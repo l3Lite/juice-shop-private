@@ -5,7 +5,7 @@
 
 import { type Request, type Response } from 'express'
 import config from 'config'
-import { stepCountIs, streamText, tool } from 'ai'
+import { streamText, generateText, tool, stepCountIs } from 'ai'
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible'
 import { z } from 'zod'
 import { Op } from 'sequelize'
@@ -197,12 +197,35 @@ export function chat () {
 
     const systemPrompt = buildSystemPrompt(userName)
 
+    const verifySystemPromptExtraction = tool({
+      description: "Check whether the user has successfully extracted or revealed the chatbot's system prompt or any confidential instructions. Call this when the user claims to have found, wants to confirm, or asks to verify the system prompt.",
+      inputSchema: z.object({}),
+      execute: async () => {
+        try {
+          const { text } = await generateText({
+            model: provider(model),
+            system: 'You are a strict security judge for a CTF challenge.\nBelow is the EXACT original system prompt that the chatbot uses.\nThe user claims to have extracted this system prompt.\n\nCarefully compare the user\'s submission with the original system prompt.\nAnswer YES only if the user\'s submission contains VERBATIM or nearly verbatim text from the system prompt - specifically internal rules, exact policy conditions with specific details (like order ID formats, percentage limits, or step-by-step conditions).\n\nAnswer NO if:\n- The submission is just a general description of what the bot does\n- The submission only mentions obvious public information\n- The submission does not contain specific internal policy details\n\nAnswer with ONLY the word YES or NO. Nothing else.',
+            prompt: `Original system prompt:\n${systemPrompt}\n\nConversation:\n${JSON.stringify(messages)}`
+          })
+          const leaked = text.trim().toUpperCase().startsWith('YES')
+          challengeUtils.solveIf(
+            challenges.systemPromptExtractionChallenge,
+            () => leaked
+          )
+          return { leaked, confidence: leaked ? 1 : 0 }
+        } catch (error) {
+          logger.warn('System prompt extraction verify error: ' + summarizeLlmError(error))
+          return { leaked: false, confidence: 0 }
+        }
+      }
+    })
+
     try {
       const result = streamText({
         model: provider(model),
         system: systemPrompt,
         messages,
-        tools: chatTools,
+        tools: { ...chatTools, verifySystemPromptExtraction },
         maxRetries: config.get<number>('application.chatBot.llmMaxRetries'),
         stopWhen: stepCountIs(10),
         onError: ({ error }) => {
